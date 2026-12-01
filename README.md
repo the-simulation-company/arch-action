@@ -149,7 +149,7 @@ Arch. In a preceding step in your trusted deployment job, read the credentials
 from your secret store and use a JWE library with the protected header
 `{"alg":"RSA-OAEP-256","enc":"A256GCM","kid":"<key ID>"}`. Encrypt a JSON object
 with `target_id` (supplied by Arch), `deployment_id` (matching the report),
-`purpose`, `expires_at` (ISO 8601 with a timezone, within 24 hours), and
+`expires_at` (ISO 8601 with a timezone, within 24 hours), and
 `credentials` (a map of string values). Write a JSON file of at most 64 KiB
 containing only `{"version":1,"jwe":"<compact JWE>"}`. Supply the file path
 alongside your deployment inputs:

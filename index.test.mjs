@@ -291,7 +291,7 @@ test('a versioned file is forwarded only on the final batch and reused after a s
   const dir = await mkdtemp(join(tmpdir(), 'arch-secrets-'));
   t.after(() => rm(dir, {recursive: true, force: true}));
   const path = join(dir, 'arch-secrets.json');
-  const envelope = {version: 1, jwe: 'header.key.iv.ciphertext.tag'};
+  const envelope = {version: 1, jwe: 'aGVhZGVy.a2V5.aXY.Y2lwaGVydGV4dA.dGFn'};
   await writeFile(path, JSON.stringify(envelope));
   const prs = Array.from({length: 501}, (_, i) => pr(i + 1, b));
   let gets = 0;
@@ -315,11 +315,15 @@ test('a versioned file is forwarded only on the final batch and reused after a s
   assert.deepEqual(sent.map(batch => [batch.complete, batch.secrets]), [
     [false, undefined], [true, envelope], [false, undefined], [true, envelope],
   ]);
-  await writeFile(path, JSON.stringify({...envelope, password: 'never-send-or-log'}));
-  await assert.rejects(run({...inputs, 'encrypted-secrets-file': path}, {}, env, async (_url, options) => {
-    assert.equal(options.method, 'GET');
-    return reply(state);
-  }), {message: 'encrypted-secrets-file must contain a version and compact JWE'});
+  for (const invalid of [{...envelope, password: 'never-send-or-log'}, {version: 1, jwe: 'a.a.a.a.a'}]) {
+    await writeFile(path, JSON.stringify(invalid));
+    await assert.rejects(run({...inputs, 'encrypted-secrets-file': path}, {}, env, async (url, options) => {
+      if (url.host === 'api.foothill.sh' && url.pathname === '/v1/deployments/current' && options.method === 'GET') {
+        return reply(state);
+      }
+      return reply({code: 'unexpected_request'}, 400);
+    }), {message: 'encrypted-secrets-file must contain a version and compact JWE'});
+  }
 });
 
 test('inventory pagination pins report identity', async () => {

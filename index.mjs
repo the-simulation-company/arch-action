@@ -477,9 +477,10 @@ async function readEncryptedSecrets(path) {
   } catch {
     throw new Error('encrypted-secrets-file must be a readable JSON file of at most 64 KiB');
   }
+  const segments = typeof envelope?.jwe === 'string' ? envelope.jwe.split('.') : [];
   if (!envelope || !Number.isSafeInteger(envelope.version) || envelope.version < 1
-      || Object.keys(envelope).length !== 2 || typeof envelope.jwe !== 'string'
-      || !/^[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+){4}$/.test(envelope.jwe)) {
+      || Object.keys(envelope).length !== 2 || segments.length !== 5
+      || segments.some(segment => !segment || Buffer.from(segment, 'base64url').toString('base64url') !== segment)) {
     throw new Error('encrypted-secrets-file must contain a version and compact JWE');
   }
   return envelope;

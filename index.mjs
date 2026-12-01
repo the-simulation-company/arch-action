@@ -1,4 +1,5 @@
 import {readFileSync, appendFileSync} from 'node:fs';
+import {open} from 'node:fs/promises';
 import {fileURLToPath} from 'node:url';
 
 const shaPattern = /^[0-9a-f]{40}$/;
@@ -459,6 +460,32 @@ export function batches(data) {
   return result;
 }
 
+async function readEncryptedSecrets(path) {
+  const limit = 64 * 1024;
+  let envelope;
+  try {
+    const file = await open(path, 'r');
+    try {
+      const info = await file.stat();
+      if (!info.isFile() || info.size > limit) throw new Error();
+      const content = await file.readFile();
+      if (content.length > limit) throw new Error();
+      envelope = JSON.parse(content.toString('utf8'));
+    } finally {
+      await file.close();
+    }
+  } catch {
+    throw new Error('encrypted-secrets-file must be a readable JSON file of at most 64 KiB');
+  }
+  const segments = typeof envelope?.jwe === 'string' ? envelope.jwe.split('.') : [];
+  if (!envelope || !Number.isSafeInteger(envelope.version) || envelope.version < 1
+      || Object.keys(envelope).length !== 2 || segments.length !== 5
+      || segments.some(segment => !segment || Buffer.from(segment, 'base64url').toString('base64url') !== segment)) {
+    throw new Error('encrypted-secrets-file must contain a version and compact JWE');
+  }
+  return envelope;
+}
+
 export async function run(inputs, event, env, fetcher = fetch) {
   const stack = inputs['arch-environment'] || 'production';
   if (!['staging', 'production'].includes(stack)) throw new Error('Invalid Arch environment');
@@ -467,6 +494,10 @@ export async function run(inputs, event, env, fetcher = fetch) {
   const github = createClient('https://api.github.com', inputs['github-token'], fetcher, true);
   if (!['', 'true', 'false'].includes(inputs['commit-messages'] || '')) {
     throw new Error('commit-messages must be true or false');
+  }
+  const secretsPath = inputs['encrypted-secrets-file'];
+  if (secretsPath && inputs.mode && inputs.mode !== 'deploy') {
+    throw new Error('encrypted-secrets-file is supported only in deploy mode');
   }
   if (inputs.mode === 'preview') return reportPreview(arch, github, inputs, event, env);
   if (!['', 'merge', 'squash'].includes(inputs['release-merge'] || '')) {
@@ -478,6 +509,7 @@ export async function run(inputs, event, env, fetcher = fetch) {
   }
   let deployment = deploymentInput(inputs, event, env, state);
   if (!deployment) return null;
+  const secrets = secretsPath ? await readEncryptedSecrets(secretsPath) : null;
   if (!shaPattern.test(deployment.revision) || !Number.isSafeInteger(deployment.order)
       || deployment.order < 0 || !Number.isFinite(Date.parse(deployment.deployed_at))
       || !/(?:Z|[+-]\d{2}:\d{2})$/i.test(deployment.deployed_at)) {
@@ -500,8 +532,9 @@ export async function run(inputs, event, env, fetcher = fetch) {
   let receipt;
   try {
   for (let batch = 0; batch < parts.length; batch++) {
+    const complete = batch === parts.length - 1;
     receipt = await arch('/v1/deployments', {
-      header, batch, ...parts[batch], complete: batch === parts.length - 1,
+      header, batch, ...parts[batch], complete, ...(complete && secrets ? {secrets} : {}),
     });
   }
   if (!['accepted', 'stale'].includes(receipt.status)) throw new Error('Deployment acceptance not confirmed');
@@ -516,7 +549,7 @@ export async function run(inputs, event, env, fetcher = fetch) {
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
   try {
-    const names = ['arch-token', 'arch-environment', 'github-token', 'mobile-build-id', 'deployed-sha', 'deployed-branch', 'deployment-id',
+    const names = ['arch-token', 'arch-environment', 'github-token', 'encrypted-secrets-file', 'mobile-build-id', 'deployed-sha', 'deployed-branch', 'deployment-id',
       'deployed-at', 'deployment-order', 'mode', 'preview-url', 'preview-environment', 'release-merge', 'commit-messages'];
     const inputs = Object.fromEntries(names.map(name => [name, process.env['INPUT_' + name.toUpperCase()] || '']));
     for (const name of ['arch-token', 'github-token']) {

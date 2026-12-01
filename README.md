@@ -111,6 +111,7 @@ participating repository; no cross-repository credential or Arch GitHub App is n
 | Input | Meaning |
 | --- | --- |
 | `arch-token` | Required target-scoped secret issued by your Arch admin |
+| `encrypted-secrets-file` | Optional path to a versioned JSON envelope, forwarded with the final deployment batch |
 | `github-token` | Defaults to the repository's temporary `github.token` |
 | `deployed-sha` | Full deployed commit SHA for direct workflow calls |
 | `deployment-id` | Unique actual deployment identity; HTTP retries keep it |
@@ -140,6 +141,30 @@ Arch's future releases, not just the code you reviewed today. Organizations that
 require immutable Action references must approve that policy or retain a commit
 pin. No executable dependencies are downloaded at runtime: this is a
 Node 24 JavaScript Action using only the standard library.
+
+### Attach encrypted deployment credentials
+
+For an enabled deployment target, get its public encryption key and key ID from
+Arch. In a preceding step in your trusted deployment job, read the credentials
+from your secret store and use a JWE library with the protected header
+`{"alg":"RSA-OAEP-256","enc":"A256GCM","kid":"<key ID>"}`. Encrypt a JSON object
+with `target_id` (supplied by Arch), `deployment_id` (matching the report),
+`expires_at` (ISO 8601 with a timezone, within 24 hours), and
+`credentials` (a map of string values). Write a JSON file of at most 64 KiB
+containing only `{"version":1,"jwe":"<compact JWE>"}`. Supply the file path
+alongside your deployment inputs:
+
+```yaml
+- uses: the-simulation-company/arch-action@latest
+  with:
+    arch-token: ${{ secrets.ARCH_DEPLOYMENT_TOKEN }}
+    encrypted-secrets-file: ${{ runner.temp }}/arch-secrets.json
+```
+
+This input is supported in deploy mode. The Action reads the envelope once and
+forwards it only to Arch, reusing it on HTTP retries. Keep the exact envelope if
+you need to redeliver the same deployment from a new workflow job. Release the
+backend's encrypted attachment support before publishing this Action update.
 
 ## How reporting works
 

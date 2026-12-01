@@ -4,6 +4,8 @@ inputs:
   arch-token:
     description: Arch admin-issued token for this deployment target.
     required: true
+  encrypted-secrets-file:
+    description: Path to a versioned JSON file containing a compact JWE. Deploy mode only.
   arch-environment:
     description: Arch service receiving the report (production or staging), not the environment your app deployed to.
     default: production

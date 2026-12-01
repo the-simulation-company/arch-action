@@ -1,5 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import {mkdtemp, rm, writeFile} from 'node:fs/promises';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
 import {batches, collect, coordination, createClient, currentDeployment, deploymentInput, previewInput, pullRequestCommits, run}
   from './index.mjs';
 
@@ -265,6 +268,7 @@ test('tokens remain on fixed origins and outgoing payload is metadata-only', asy
   await run({...inputs, 'deployed-branch': 'staging', 'api-url': 'https://evil.example'}, {}, env, fetcher);
   assert.equal(sent[0].header.branch, 'staging');
   assert.equal(sent[0].header.revision, b);
+  assert.equal(Object.hasOwn(sent[0], 'secrets'), false);
   assert.doesNotMatch(JSON.stringify(sent), /github-secret|arch-secret|source|diff/);
   await assert.rejects(createClient('https://api.github.com', 'token')('https://evil.example/'), /Cross-origin/);
 });
@@ -281,6 +285,41 @@ test('stale inventory refreshes cursor and recomputes without changing deploymen
   await run(inputs, {}, env, fetcher);
   assert.deepEqual(sent.map(p => p.header.expected_report_id), ['old', 'new']);
   assert.equal(sent[0].header.deployment_id, sent[1].header.deployment_id);
+});
+
+test('a versioned file is forwarded only on the final batch and reused after a stale base', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'arch-secrets-'));
+  t.after(() => rm(dir, {recursive: true, force: true}));
+  const path = join(dir, 'arch-secrets.json');
+  const envelope = {version: 1, jwe: 'header.key.iv.ciphertext.tag'};
+  await writeFile(path, JSON.stringify(envelope));
+  const prs = Array.from({length: 501}, (_, i) => pr(i + 1, b));
+  let gets = 0;
+  const sent = [];
+  const fetcher = async (url, options) => {
+    if (url.host === 'api.github.com') {
+      if (url.pathname.includes('/compare/')) return reply(comparison([{sha: b}], a, {[b]: c}));
+      const page = Number(url.searchParams.get('page'));
+      return reply(url.searchParams.get('state') === 'closed'
+        ? prs.slice((page - 1) * 100, page * 100) : []);
+    }
+    if (options.method === 'GET') return reply({...state, report_id: ++gets === 1 ? 'old' : 'new'});
+    sent.push(JSON.parse(options.body));
+    if (sent.length === 2) {
+      await rm(path); // A rebased report must reuse the envelope already read.
+      return reply({code: 'stale_inventory'}, 409);
+    }
+    return reply({status: 'accepted'});
+  };
+  await run({...inputs, 'encrypted-secrets-file': path}, {}, env, fetcher);
+  assert.deepEqual(sent.map(batch => [batch.complete, batch.secrets]), [
+    [false, undefined], [true, envelope], [false, undefined], [true, envelope],
+  ]);
+  await writeFile(path, JSON.stringify({...envelope, password: 'never-send-or-log'}));
+  await assert.rejects(run({...inputs, 'encrypted-secrets-file': path}, {}, env, async (_url, options) => {
+    assert.equal(options.method, 'GET');
+    return reply(state);
+  }), {message: 'encrypted-secrets-file must contain a version and compact JWE'});
 });
 
 test('inventory pagination pins report identity', async () => {

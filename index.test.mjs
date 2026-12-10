@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {mkdtemp, rm, writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
-import {batches, collect, coordination, createClient, currentDeployment, deploymentInput, previewInput, pullRequestCommits, run}
+import {HttpError, batches, collect, coordination, createClient, currentDeployment, deploymentInput, previewInput, pullRequestCommits, run}
   from './index.mjs';
 
 const a = 'a'.repeat(40), b = 'b'.repeat(40), c = 'c'.repeat(40);
@@ -708,4 +708,92 @@ test('deployment PRs carry their GitHub author only when GitHub names one', asyn
   assert.deepEqual(byNumber[2].author, {login: 'octocat', id: 583231});
   assert.equal('author' in byNumber[3], false);
   assert.doesNotMatch(JSON.stringify(result), /do-not-send/);
+});
+
+test('truncated compare responses recover tail commits and head tree from commit history', async () => {
+  const d = 'd'.repeat(40);
+  const commitObj = (sha, tree = sha, date = '2026-10-07T11:30:00Z') =>
+    ({sha, commit: {tree: {sha: tree}, committer: {date}}});
+  const get = async path => {
+    if (path.includes(`/compare/${a}...${b}`)) {
+      return {status: 'ahead', total_commits: 3, base_commit: commitObj(a), commits: [commitObj(c)]};
+    }
+    if (path.includes(`/commits?sha=${b}`)) return [commitObj(b), commitObj(d), commitObj(c), commitObj(a)];
+    if (path.includes('/pulls?state=closed')) {
+      return [
+        {...pr(10, c), updated_at: '2026-10-07T11:31:00Z'},
+        {...pr(11, d), updated_at: '2026-10-07T11:32:00Z'},
+        {...pr(12, b), updated_at: '2026-10-07T11:33:00Z'},
+      ];
+    }
+    if (path.includes('/pulls')) return [];
+    throw Error(path);
+  };
+  const result = await collect(get, state.repository, state, deployment, 'merge', false);
+  assert.equal(result.inventory, 'delta');
+  assert.equal(result.no_code_change, false);
+  assert.deepEqual(result.prs.map(p => p.number), [10, 11, 12]);
+
+  // Identical head tree recovered from commit history still detects unchanged code.
+  const unchanged = await collect(async path => {
+    if (path.includes(`/commits?sha=${b}`)) return [commitObj(b, a), commitObj(c)];
+    return get(path);
+  }, state.repository, state, deployment, 'merge', false);
+  assert.equal(unchanged.no_code_change, true);
+  assert(unchanged.prs.every(p => p.body === null));
+});
+
+test('forward delta stops scanning closed PRs once a full page is older than the commit window', async () => {
+  const pagesRead = [];
+  const makePage = (start, updatedAt) => Array.from({length: 100}, (_, i) => ({
+    ...pr(start + i, '9'.repeat(40)), updated_at: updatedAt,
+  }));
+  const get = async path => {
+    if (path.includes(`/compare/${a}...${b}`)) {
+      return comparison([{sha: b, commit: {committer: {date: '2026-10-07T11:50:00Z'}}}]);
+    }
+    if (path.includes('/pulls?state=closed')) {
+      assert.match(path, /sort=updated&direction=desc/);
+      const page = Number(new URL(path, 'https://x').searchParams.get('page'));
+      pagesRead.push(page);
+      if (page === 1) return [{...pr(2, b), updated_at: '2026-10-07T11:51:00Z'}, ...makePage(100, '2026-10-06T00:00:00Z').slice(1)];
+      if (page === 2) return makePage(200, '2026-10-04T00:00:00Z');
+      throw Error('should not read page 3+');
+    }
+    if (path.includes(`/commits/${b}/pulls`)) return [];
+    throw Error(path);
+  };
+  const result = await collect(get, state.repository, {...state, deployed_at: '2026-10-07T11:40:00Z'}, deployment, 'merge', false);
+  assert.deepEqual(pagesRead, [1, 2]);
+  assert.deepEqual(result.prs.map(p => p.number), [2]);
+});
+
+test('associated PRs skip redundant compare for added commits and ignore unreachable merge commits', async () => {
+  const ghost = 'f'.repeat(40);
+  const compareCalls = [];
+  const get = async path => {
+    if (path.includes(`/compare/${a}...${b}`)) return comparison([{sha: b}]);
+    if (path.includes('/pulls?state=closed')) return [];
+    if (path.includes(`/commits/${b}/pulls`)) {
+      return [pr(2, b), pr(3, null), pr(4, ghost)];
+    }
+    if (path.includes(`/compare/${ghost}...${b}`)) {
+      compareCalls.push(path);
+      throw new HttpError(404);
+    }
+    if (path.includes('/compare/')) {
+      compareCalls.push(path);
+      throw Error(`unexpected compare: ${path}`);
+    }
+    throw Error(path);
+  };
+  const result = await collect(get, state.repository, state, deployment, 'merge', false);
+  assert.deepEqual(result.prs.map(p => p.number), [2]);
+  assert.equal(compareCalls.length, 1);
+
+  // Non-404/409/422 errors (e.g. 403 rate limit) still fail loudly.
+  await assert.rejects(collect(async path => {
+    if (path.includes(`/compare/${ghost}...${b}`)) throw new HttpError(403);
+    return get(path);
+  }, state.repository, state, deployment, 'merge', false), /HTTP 403/);
 });

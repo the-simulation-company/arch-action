@@ -3,6 +3,7 @@ import {open} from 'node:fs/promises';
 import {fileURLToPath} from 'node:url';
 
 const shaPattern = /^[0-9a-f]{40}$/;
+const DELTA_PULLS_BUFFER_MS = 48 * 60 * 60 * 1000;
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
 
 export class HttpError extends Error {
@@ -264,15 +265,28 @@ export function createClient(origin, token, fetcher = fetch, github = false) {
   };
 }
 
-async function pages(get, path, field) {
+async function pages(get, path, field, stop) {
   const result = [];
   for (let page = 1; ; page++) {
     const value = await get(`${path}${path.includes('?') ? '&' : '?'}per_page=100&page=${page}`);
     const entries = field ? value[field] : value;
     if (!Array.isArray(entries)) throw new Error('Incomplete GitHub response');
     result.push(...entries);
-    if (entries.length < 100) return result;
+    if (entries.length < 100 || stop?.(entries)) return result;
   }
+}
+
+function deltaPullsCutoffMs(commits, state) {
+  if (!commits.length) return null;
+  let earliest = Infinity;
+  for (const commit of commits) {
+    const timestamp = Date.parse(commit.commit?.committer?.date || commit.commit?.author?.date || '');
+    if (!Number.isFinite(timestamp)) return null;
+    if (timestamp < earliest) earliest = timestamp;
+  }
+  const deployedAt = Date.parse(state.deployed_at || '');
+  if (Number.isFinite(deployedAt) && deployedAt < earliest) earliest = deployedAt;
+  return Number.isFinite(earliest) ? earliest - DELTA_PULLS_BUFFER_MS : null;
 }
 
 export async function currentDeployment(arch, reportId) {
@@ -329,10 +343,34 @@ export async function collect(github, repository, state, deployment, releaseMerg
         if (comparison.status === 'ahead' && state.revision !== deployment.revision) {
           // Reuse the full comparison, including a head commit on a later page.
           const base = comparison.base_commit;
-          const head = commits.find(commit => commit.sha === deployment.revision);
+          let head = commits.find(commit => commit.sha === deployment.revision);
+          if (!head && Number.isSafeInteger(comparison.total_commits) && comparison.total_commits > commits.length) {
+            // GitHub can truncate large compare ranges; walk commits back from head to fill the tail.
+            const seen = new Set(commits.map(commit => commit.sha));
+            const extra = [];
+            for (let page = 1; ; page++) {
+              const listed = await github(`${repo}/commits?sha=${deployment.revision}&per_page=100&page=${page}`);
+              if (!Array.isArray(listed)) throw new Error('Incomplete GitHub response');
+              let done = false;
+              for (const commit of listed) {
+                if (commit.sha === state.revision) {
+                  done = true;
+                  break;
+                }
+                if (seen.has(commit.sha)) continue;
+                seen.add(commit.sha);
+                extra.push(commit);
+              }
+              if (done || listed.length < 100) break;
+            }
+            commits = [...commits, ...extra.reverse()];
+            head = commits.find(commit => commit.sha === deployment.revision)
+              || await github(`${repo}/commits/${deployment.revision}`);
+          }
           const baseTree = base?.commit?.tree?.sha;
           const headTree = head?.commit?.tree?.sha;
-          if (base?.sha !== state.revision || !shaPattern.test(baseTree || '') || !shaPattern.test(headTree || '')) {
+          if (base?.sha !== state.revision || head?.sha !== deployment.revision
+              || !shaPattern.test(baseTree || '') || !shaPattern.test(headTree || '')) {
             throw new Error('Incomplete commit tree response');
           }
           noCodeChange = baseTree === headTree && deployment.mobile_build_id === (state.mobile_build_id || undefined);
@@ -343,6 +381,7 @@ export async function collect(github, repository, state, deployment, releaseMerg
     }
   }
   const inventory = new Map();
+  const added = replace ? new Set() : new Set(commits.map(commit => commit.sha));
   if (replace) {
     const recorded = deployment.mode === 'refresh'
       ? new Map(state.prs.map(p => [p.number, p.revision])) : null;
@@ -375,9 +414,9 @@ export async function collect(github, repository, state, deployment, releaseMerg
       throw new Error('Metadata refresh could not find every recorded PR');
     }
   } else {
-    const added = new Set(commits.map(commit => commit.sha));
     const recorded = new Set(state.prs.map(pr => pr.number));
     const previous = new Set([state.revision, ...state.prs.map(pr => pr.revision)]);
+    const scanCommits = [...commits];
     // A squash release lands as one commit; the PRs it carries are behind its release PR's head.
     const squashed = new Set();
     if (releaseMerge === 'squash') {
@@ -387,12 +426,20 @@ export async function collect(github, repository, state, deployment, releaseMerg
               || !inRepository(release, repository) || !shaPattern.test(release.head?.sha || '')) continue;
           // ponytail: compares from the fork point, so cost grows with source history since it.
           const source = await pages(github, `${repo}/compare/${state.revision}...${release.head.sha}`, 'commits');
-          for (const sourceCommit of source) squashed.add(sourceCommit.sha);
+          for (const sourceCommit of source) {
+            squashed.add(sourceCommit.sha);
+            scanCommits.push(sourceCommit);
+          }
         }
       }
     }
+    const cutoff = deltaPullsCutoffMs(scanCommits, state);
+    const stopClosedScan = cutoff === null ? null : entries => entries.every(pr => {
+      const updated = Date.parse(pr.updated_at || '');
+      return Number.isFinite(updated) && updated < cutoff;
+    });
     // A commit's associated-PR endpoint can omit inner PRs in a merged stack.
-    for (const pr of await pages(github, `${repo}/pulls?state=closed`)) {
+    for (const pr of await pages(github, `${repo}/pulls?state=closed&sort=updated&direction=desc`, undefined, stopClosedScan)) {
       if (!pr.merged_at || !inRepository(pr, repository)) continue;
       if (added.has(pr.merge_commit_sha)) {
         add(pr, !noCodeChange);
@@ -412,10 +459,14 @@ export async function collect(github, repository, state, deployment, releaseMerg
       const merged = (await associated(commit.sha))
         .filter(pr => pr.merged_at && inRepository(pr, repository));
       for (const pr of merged) {
-        let included = inventory.has(pr.number);
-        if (!replace) {
-          const result = await github(`${repo}/compare/${pr.merge_commit_sha}...${deployment.revision}?per_page=1`);
-          included = ['ahead', 'identical'].includes(result.status);
+        let included = replace ? inventory.has(pr.number) : added.has(pr.merge_commit_sha);
+        if (!replace && !included && shaPattern.test(pr.merge_commit_sha || '')) {
+          try {
+            const result = await github(`${repo}/compare/${pr.merge_commit_sha}...${deployment.revision}?per_page=1`);
+            included = ['ahead', 'identical'].includes(result.status);
+          } catch (error) {
+            if (![404, 409, 422].includes(error.status)) throw error;
+          }
         }
         if (included) {
           add(pr, !noCodeChange);

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {mkdtemp, rm, writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
-import {batches, collect, coordination, createClient, currentDeployment, deploymentInput, previewInput, pullRequestCommits, run}
+import {HttpError, batches, collect, coordination, createClient, currentDeployment, deploymentInput, previewInput, pullRequestCommits, run}
   from './index.mjs';
 
 const a = 'a'.repeat(40), b = 'b'.repeat(40), c = 'c'.repeat(40);
@@ -708,4 +708,205 @@ test('deployment PRs carry their GitHub author only when GitHub names one', asyn
   assert.deepEqual(byNumber[2].author, {login: 'octocat', id: 583231});
   assert.equal('author' in byNumber[3], false);
   assert.doesNotMatch(JSON.stringify(result), /do-not-send/);
+});
+
+test('truncated compare responses recover tail commits and head tree from commit history', async () => {
+  const d = 'd'.repeat(40);
+  const commitObj = (sha, tree = sha, date = '2026-10-07T11:30:00Z') =>
+    ({sha, commit: {tree: {sha: tree}, committer: {date}}});
+  const get = async path => {
+    if (path.includes(`/compare/${a}...${b}`)) {
+      return {status: 'ahead', total_commits: 3, base_commit: commitObj(a), commits: [commitObj(c)]};
+    }
+    if (path.includes(`/commits?sha=${b}`)) return [commitObj(b), commitObj(d), commitObj(c), commitObj(a)];
+    if (path.includes('/pulls?state=closed')) {
+      return [
+        {...pr(10, c), updated_at: '2026-10-07T11:31:00Z'},
+        {...pr(11, d), updated_at: '2026-10-07T11:32:00Z'},
+        {...pr(12, b), updated_at: '2026-10-07T11:33:00Z'},
+      ];
+    }
+    if (path.includes('/pulls')) return [];
+    throw Error(path);
+  };
+  const result = await collect(get, state.repository, state, deployment, 'merge', false);
+  assert.equal(result.inventory, 'delta');
+  assert.equal(result.no_code_change, false);
+  assert.deepEqual(result.prs.map(p => p.number), [10, 11, 12]);
+
+  // Identical head tree recovered from commit history still detects unchanged code.
+  const unchanged = await collect(async path => {
+    if (path.includes(`/compare/${a}...${b}`)) {
+      return {status: 'ahead', total_commits: 2, base_commit: commitObj(a), commits: [commitObj(c)]};
+    }
+    if (path.includes(`/commits?sha=${b}`)) return [commitObj(b, a), commitObj(c), commitObj(a)];
+    return get(path);
+  }, state.repository, state, deployment, 'merge', false);
+  assert.equal(unchanged.no_code_change, true);
+  assert(unchanged.prs.every(p => p.body === null));
+
+  // Interleaved merge history continues past base to recover branch commits while excluding base ancestors.
+  const oldBase = '0'.repeat(40);
+  const branchOld = 'e'.repeat(40);
+  const mergeNode = (sha, parents, date = '2026-10-07T11:30:00Z') =>
+    ({sha, parents: parents.map(p => ({sha: p})), commit: {tree: {sha}, committer: {date}}});
+  const interleaved = await collect(async path => {
+    if (path.includes(`/compare/${a}...${b}`)) {
+      return {status: 'ahead', total_commits: 3, base_commit: mergeNode(a, [oldBase]), commits: [mergeNode(c, [branchOld])]};
+    }
+    if (path.includes(`/commits?sha=${b}`)) {
+      return [
+        mergeNode(b, [a, c], '2026-10-07T11:50:00Z'),
+        mergeNode(a, [oldBase], '2026-10-07T11:40:00Z'),
+        mergeNode(oldBase, [], '2026-10-07T11:35:00Z'),
+        mergeNode(c, [branchOld], '2026-10-07T11:20:00Z'),
+        mergeNode(branchOld, [], '2026-10-07T11:10:00Z'),
+      ];
+    }
+    if (path.includes('/pulls?state=closed')) {
+      return [
+        {...pr(10, oldBase), updated_at: '2026-10-07T11:36:00Z'},
+        {...pr(11, branchOld), updated_at: '2026-10-07T11:11:00Z'},
+        {...pr(12, c), updated_at: '2026-10-07T11:21:00Z'},
+        {...pr(13, b), updated_at: '2026-10-07T11:51:00Z'},
+      ];
+    }
+    if (path.includes('/pulls')) return [];
+    throw Error(path);
+  }, state.repository, state, deployment, 'merge', false);
+  assert.deepEqual(interleaved.prs.map(p => p.number), [11, 12, 13]);
+
+  // Two-page recovery verifies candidates against base when base ancestry is unresolved,
+  // so an old ancestor cannot satisfy total_commits and hide a genuinely new commit on page 2.
+  const midBase = '1'.repeat(40);
+  const oldAncestor = '2'.repeat(40);
+  const newOnPage2 = '3'.repeat(40);
+  const filler = Array.from({length: 97}, (_, i) =>
+    mergeNode((0x100 + i).toString(16).padStart(40, '0'), [c], '2026-10-07T11:45:00Z'));
+  const twoPagePages = [];
+  const twoPage = await collect(async path => {
+    if (path.includes(`/compare/${a}...${b}`)) {
+      return {status: 'ahead', total_commits: 100, base_commit: mergeNode(a, [midBase]), commits: [mergeNode(c, [oldAncestor])]};
+    }
+    if (path.includes(`/commits?sha=${b}`)) {
+      const page = Number(new URL(path, 'https://x').searchParams.get('page'));
+      twoPagePages.push(page);
+      if (page === 1) {
+        return [
+          mergeNode(b, [a, c], '2026-10-07T11:55:00Z'),
+          mergeNode(a, [midBase], '2026-10-07T11:50:00Z'),
+          ...filler,
+          mergeNode(oldAncestor, [], '2026-10-07T11:40:00Z'),
+        ];
+      }
+      return [
+        mergeNode(midBase, [oldAncestor], '2026-10-07T11:30:00Z'),
+        mergeNode(newOnPage2, [oldAncestor], '2026-10-07T11:25:00Z'),
+      ];
+    }
+    if (path.includes(`/compare/${oldAncestor}...${a}`)) return {status: 'ahead'};
+    if (path.includes(`...${a}`)) return {status: 'diverged'};
+    if (path.includes('/pulls?state=closed')) {
+      return [
+        {...pr(20, oldAncestor), updated_at: '2026-10-07T11:41:00Z'},
+        {...pr(21, newOnPage2), updated_at: '2026-10-07T11:26:00Z'},
+        {...pr(22, b), updated_at: '2026-10-07T11:56:00Z'},
+      ];
+    }
+    if (path.includes('/pulls')) return [];
+    throw Error(path);
+  }, state.repository, state, deployment, 'merge', false);
+  assert.deepEqual(twoPagePages, [1, 2]);
+  assert.deepEqual(twoPage.prs.map(p => p.number), [21, 22]);
+
+  // Paginated linear history descending from base makes zero per-commit ancestry compare probes.
+  const linear = Array.from({length: 120}, (_, i) => (0x300 + i).toString(16).padStart(40, '0'));
+  linear[linear.length - 1] = b;
+  const linearNodes = linear.map((sha, i) => mergeNode(sha, [i === 0 ? a : linear[i - 1]], '2026-10-07T11:45:00Z'));
+  const linearListed = [...linearNodes].reverse().concat([mergeNode(a, [midBase], '2026-10-07T11:30:00Z')]);
+  const probeCalls = [];
+  const linearResult = await collect(async path => {
+    if (path.includes(`/compare/${a}...${b}`)) {
+      return {status: 'ahead', total_commits: linear.length, base_commit: mergeNode(a, [midBase]), commits: linearNodes.slice(0, 50)};
+    }
+    if (path.includes(`/commits?sha=${b}`)) {
+      const page = Number(new URL(path, 'https://x').searchParams.get('page'));
+      return linearListed.slice((page - 1) * 100, page * 100);
+    }
+    if (path.includes('/compare/')) {
+      probeCalls.push(path);
+      throw Error(`unexpected probe: ${path}`);
+    }
+    if (path.includes('/pulls?state=closed')) {
+      return [{...pr(30, b), updated_at: '2026-10-07T11:46:00Z'}];
+    }
+    if (path.includes('/pulls')) return [];
+    throw Error(path);
+  }, state.repository, state, deployment, 'merge', false);
+  assert.deepEqual(probeCalls, []);
+  assert.deepEqual(linearResult.prs.map(p => p.number), [30]);
+
+  // If recovery still cannot account for total_commits, reject rather than submit a partial delta.
+  await assert.rejects(collect(async path => {
+    if (path.includes(`/compare/${a}...${b}`)) {
+      return {status: 'ahead', total_commits: 5, base_commit: commitObj(a), commits: [commitObj(c)]};
+    }
+    if (path.includes(`/commits?sha=${b}`)) return [commitObj(b), commitObj(c), commitObj(a)];
+    return get(path);
+  }, state.repository, state, deployment, 'merge', false), /Incomplete comparison commit recovery/);
+});
+
+test('forward delta stops scanning closed PRs once a full page is older than the commit window', async () => {
+  const pagesRead = [];
+  const makePage = (start, updatedAt) => Array.from({length: 100}, (_, i) => ({
+    ...pr(start + i, '9'.repeat(40)), updated_at: updatedAt,
+  }));
+  const get = async path => {
+    if (path.includes(`/compare/${a}...${b}`)) {
+      return comparison([{sha: b, commit: {committer: {date: '2026-10-07T11:50:00Z'}}}]);
+    }
+    if (path.includes('/pulls?state=closed')) {
+      assert.match(path, /sort=updated&direction=desc/);
+      const page = Number(new URL(path, 'https://x').searchParams.get('page'));
+      pagesRead.push(page);
+      if (page === 1) return [{...pr(2, b), updated_at: '2026-10-07T11:51:00Z'}, ...makePage(100, '2026-10-06T00:00:00Z').slice(1)];
+      if (page === 2) return makePage(200, '2026-10-04T00:00:00Z');
+      throw Error('should not read page 3+');
+    }
+    if (path.includes(`/commits/${b}/pulls`)) return [];
+    throw Error(path);
+  };
+  const result = await collect(get, state.repository, {...state, deployed_at: '2026-10-07T11:40:00Z'}, deployment, 'merge', false);
+  assert.deepEqual(pagesRead, [1, 2]);
+  assert.deepEqual(result.prs.map(p => p.number), [2]);
+});
+
+test('associated PRs skip redundant compare for added commits and ignore unreachable merge commits', async () => {
+  const ghost = 'f'.repeat(40);
+  const compareCalls = [];
+  const get = async path => {
+    if (path.includes(`/compare/${a}...${b}`)) return comparison([{sha: b}]);
+    if (path.includes('/pulls?state=closed')) return [];
+    if (path.includes(`/commits/${b}/pulls`)) {
+      return [pr(2, b), pr(3, null), pr(4, ghost)];
+    }
+    if (path.includes(`/compare/${ghost}...${b}`)) {
+      compareCalls.push(path);
+      throw new HttpError(404);
+    }
+    if (path.includes('/compare/')) {
+      compareCalls.push(path);
+      throw Error(`unexpected compare: ${path}`);
+    }
+    throw Error(path);
+  };
+  const result = await collect(get, state.repository, state, deployment, 'merge', false);
+  assert.deepEqual(result.prs.map(p => p.number), [2]);
+  assert.equal(compareCalls.length, 1);
+
+  // Non-404/409/422 errors (e.g. 403 rate limit) still fail loudly.
+  await assert.rejects(collect(async path => {
+    if (path.includes(`/compare/${ghost}...${b}`)) throw new HttpError(403);
+    return get(path);
+  }, state.repository, state, deployment, 'merge', false), /HTTP 403/);
 });

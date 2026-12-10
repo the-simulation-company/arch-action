@@ -819,6 +819,33 @@ test('truncated compare responses recover tail commits and head tree from commit
   assert.deepEqual(twoPagePages, [1, 2]);
   assert.deepEqual(twoPage.prs.map(p => p.number), [21, 22]);
 
+  // Paginated linear history descending from base makes zero per-commit ancestry compare probes.
+  const linear = Array.from({length: 120}, (_, i) => (0x300 + i).toString(16).padStart(40, '0'));
+  linear[linear.length - 1] = b;
+  const linearNodes = linear.map((sha, i) => mergeNode(sha, [i === 0 ? a : linear[i - 1]], '2026-10-07T11:45:00Z'));
+  const linearListed = [...linearNodes].reverse().concat([mergeNode(a, [midBase], '2026-10-07T11:30:00Z')]);
+  const probeCalls = [];
+  const linearResult = await collect(async path => {
+    if (path.includes(`/compare/${a}...${b}`)) {
+      return {status: 'ahead', total_commits: linear.length, base_commit: mergeNode(a, [midBase]), commits: linearNodes.slice(0, 50)};
+    }
+    if (path.includes(`/commits?sha=${b}`)) {
+      const page = Number(new URL(path, 'https://x').searchParams.get('page'));
+      return linearListed.slice((page - 1) * 100, page * 100);
+    }
+    if (path.includes('/compare/')) {
+      probeCalls.push(path);
+      throw Error(`unexpected probe: ${path}`);
+    }
+    if (path.includes('/pulls?state=closed')) {
+      return [{...pr(30, b), updated_at: '2026-10-07T11:46:00Z'}];
+    }
+    if (path.includes('/pulls')) return [];
+    throw Error(path);
+  }, state.repository, state, deployment, 'merge', false);
+  assert.deepEqual(probeCalls, []);
+  assert.deepEqual(linearResult.prs.map(p => p.number), [30]);
+
   // If recovery still cannot account for total_commits, reject rather than submit a partial delta.
   await assert.rejects(collect(async path => {
     if (path.includes(`/compare/${a}...${b}`)) {

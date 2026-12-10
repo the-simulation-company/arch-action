@@ -370,6 +370,29 @@ export async function collect(github, repository, state, deployment, releaseMerg
                   }
                 }
               }
+              // Any strict descendant of base or of a confirmed-new commit cannot be an ancestor of base.
+              const children = new Map();
+              for (const commit of bySha.values()) {
+                for (const parent of commit.parents || []) {
+                  if (!parent?.sha) continue;
+                  if (!children.has(parent.sha)) children.set(parent.sha, []);
+                  children.get(parent.sha).push(commit.sha);
+                }
+              }
+              const knownNew = new Set(confirmedNew);
+              const newQueue = [...confirmedNew, ...(children.get(state.revision) || [])];
+              while (newQueue.length) {
+                const sha = newQueue.pop();
+                if (inBase.has(sha)) continue;
+                if (!knownNew.has(sha)) {
+                  knownNew.add(sha);
+                  for (const child of children.get(sha) || []) newQueue.push(child);
+                } else {
+                  for (const child of children.get(sha) || []) {
+                    if (!knownNew.has(child) && !inBase.has(child)) newQueue.push(child);
+                  }
+                }
+              }
               const merged = new Map();
               for (const commit of commits) {
                 if (!inBase.has(commit.sha)) merged.set(commit.sha, commit);
@@ -378,9 +401,9 @@ export async function collect(github, repository, state, deployment, releaseMerg
                 const commit = listedOrder[i];
                 if (!inBase.has(commit.sha) && !merged.has(commit.sha)) merged.set(commit.sha, commit);
               }
-              return {merged, unresolvedBase};
+              return {merged, unresolvedBase, knownNew};
             };
-            let {merged: recovered, unresolvedBase} = computeDiff();
+            let {merged: recovered, unresolvedBase, knownNew} = computeDiff();
             for (let page = 1; ; page++) {
               const listed = await github(`${repo}/commits?sha=${deployment.revision}&per_page=100&page=${page}`);
               if (!Array.isArray(listed)) throw new Error('Incomplete GitHub response');
@@ -389,16 +412,16 @@ export async function collect(github, repository, state, deployment, releaseMerg
                 if (!bySha.has(commit.sha)) bySha.set(commit.sha, commit);
                 listedOrder.push(commit);
               }
-              ({merged: recovered, unresolvedBase} = computeDiff());
+              ({merged: recovered, unresolvedBase, knownNew} = computeDiff());
               if (unresolvedBase && ((seenBase && recovered.size >= comparison.total_commits && recovered.has(deployment.revision))
                   || listed.length < 100)) {
                 for (const sha of [...recovered.keys()]) {
-                  if (confirmedNew.has(sha) || confirmedInBase.has(sha)) continue;
+                  if (knownNew.has(sha) || confirmedInBase.has(sha)) continue;
                   const rel = await github(`${repo}/compare/${sha}...${state.revision}?per_page=1`);
                   if (['ahead', 'identical'].includes(rel.status)) confirmedInBase.add(sha);
                   else confirmedNew.add(sha);
                 }
-                ({merged: recovered, unresolvedBase} = computeDiff());
+                ({merged: recovered, unresolvedBase, knownNew} = computeDiff());
               }
               if ((seenBase && recovered.size >= comparison.total_commits && recovered.has(deployment.revision))
                   || listed.length < 100) break;

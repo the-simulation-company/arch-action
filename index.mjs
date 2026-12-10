@@ -346,16 +346,24 @@ export async function collect(github, repository, state, deployment, releaseMerg
           let head = commits.find(commit => commit.sha === deployment.revision);
           if (!head && Number.isSafeInteger(comparison.total_commits) && comparison.total_commits > commits.length) {
             // GitHub can truncate large compare ranges; walk head history and exclude ancestors of base.
+            const fromCompare = new Set(commits.map(commit => commit.sha));
             const bySha = new Map(commits.map(commit => [commit.sha, commit]));
             if (base?.sha === state.revision) bySha.set(base.sha, base);
             const listedOrder = [];
+            const confirmedInBase = new Set([state.revision]);
+            const confirmedNew = new Set(fromCompare);
             let seenBase = false;
             const computeDiff = () => {
-              const inBase = new Set([state.revision]);
-              const queue = [state.revision];
+              const inBase = new Set(confirmedInBase);
+              const queue = [...confirmedInBase];
+              let unresolvedBase = false;
               while (queue.length) {
                 const current = bySha.get(queue.pop());
-                for (const parent of current?.parents || []) {
+                if (!current) {
+                  unresolvedBase = true;
+                  continue;
+                }
+                for (const parent of current.parents || []) {
                   if (parent?.sha && !inBase.has(parent.sha)) {
                     inBase.add(parent.sha);
                     queue.push(parent.sha);
@@ -370,9 +378,9 @@ export async function collect(github, repository, state, deployment, releaseMerg
                 const commit = listedOrder[i];
                 if (!inBase.has(commit.sha) && !merged.has(commit.sha)) merged.set(commit.sha, commit);
               }
-              return merged;
+              return {merged, unresolvedBase};
             };
-            let recovered = computeDiff();
+            let {merged: recovered, unresolvedBase} = computeDiff();
             for (let page = 1; ; page++) {
               const listed = await github(`${repo}/commits?sha=${deployment.revision}&per_page=100&page=${page}`);
               if (!Array.isArray(listed)) throw new Error('Incomplete GitHub response');
@@ -381,7 +389,17 @@ export async function collect(github, repository, state, deployment, releaseMerg
                 if (!bySha.has(commit.sha)) bySha.set(commit.sha, commit);
                 listedOrder.push(commit);
               }
-              recovered = computeDiff();
+              ({merged: recovered, unresolvedBase} = computeDiff());
+              if (unresolvedBase && ((seenBase && recovered.size >= comparison.total_commits && recovered.has(deployment.revision))
+                  || listed.length < 100)) {
+                for (const sha of [...recovered.keys()]) {
+                  if (confirmedNew.has(sha) || confirmedInBase.has(sha)) continue;
+                  const rel = await github(`${repo}/compare/${sha}...${state.revision}?per_page=1`);
+                  if (['ahead', 'identical'].includes(rel.status)) confirmedInBase.add(sha);
+                  else confirmedNew.add(sha);
+                }
+                ({merged: recovered, unresolvedBase} = computeDiff());
+              }
               if ((seenBase && recovered.size >= comparison.total_commits && recovered.has(deployment.revision))
                   || listed.length < 100) break;
             }

@@ -776,6 +776,49 @@ test('truncated compare responses recover tail commits and head tree from commit
   }, state.repository, state, deployment, 'merge', false);
   assert.deepEqual(interleaved.prs.map(p => p.number), [11, 12, 13]);
 
+  // Two-page recovery verifies candidates against base when base ancestry is unresolved,
+  // so an old ancestor cannot satisfy total_commits and hide a genuinely new commit on page 2.
+  const midBase = '1'.repeat(40);
+  const oldAncestor = '2'.repeat(40);
+  const newOnPage2 = '3'.repeat(40);
+  const filler = Array.from({length: 97}, (_, i) =>
+    mergeNode((0x100 + i).toString(16).padStart(40, '0'), [c], '2026-10-07T11:45:00Z'));
+  const twoPagePages = [];
+  const twoPage = await collect(async path => {
+    if (path.includes(`/compare/${a}...${b}`)) {
+      return {status: 'ahead', total_commits: 100, base_commit: mergeNode(a, [midBase]), commits: [mergeNode(c, [oldAncestor])]};
+    }
+    if (path.includes(`/commits?sha=${b}`)) {
+      const page = Number(new URL(path, 'https://x').searchParams.get('page'));
+      twoPagePages.push(page);
+      if (page === 1) {
+        return [
+          mergeNode(b, [a, c], '2026-10-07T11:55:00Z'),
+          mergeNode(a, [midBase], '2026-10-07T11:50:00Z'),
+          ...filler,
+          mergeNode(oldAncestor, [], '2026-10-07T11:40:00Z'),
+        ];
+      }
+      return [
+        mergeNode(midBase, [oldAncestor], '2026-10-07T11:30:00Z'),
+        mergeNode(newOnPage2, [oldAncestor], '2026-10-07T11:25:00Z'),
+      ];
+    }
+    if (path.includes(`/compare/${oldAncestor}...${a}`)) return {status: 'ahead'};
+    if (path.includes(`...${a}`)) return {status: 'diverged'};
+    if (path.includes('/pulls?state=closed')) {
+      return [
+        {...pr(20, oldAncestor), updated_at: '2026-10-07T11:41:00Z'},
+        {...pr(21, newOnPage2), updated_at: '2026-10-07T11:26:00Z'},
+        {...pr(22, b), updated_at: '2026-10-07T11:56:00Z'},
+      ];
+    }
+    if (path.includes('/pulls')) return [];
+    throw Error(path);
+  }, state.repository, state, deployment, 'merge', false);
+  assert.deepEqual(twoPagePages, [1, 2]);
+  assert.deepEqual(twoPage.prs.map(p => p.number), [21, 22]);
+
   // If recovery still cannot account for total_commits, reject rather than submit a partial delta.
   await assert.rejects(collect(async path => {
     if (path.includes(`/compare/${a}...${b}`)) {

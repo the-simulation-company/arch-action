@@ -345,27 +345,51 @@ export async function collect(github, repository, state, deployment, releaseMerg
           const base = comparison.base_commit;
           let head = commits.find(commit => commit.sha === deployment.revision);
           if (!head && Number.isSafeInteger(comparison.total_commits) && comparison.total_commits > commits.length) {
-            // GitHub can truncate large compare ranges; walk commits back from head to fill the tail.
-            const seen = new Set(commits.map(commit => commit.sha));
-            const extra = [];
+            // GitHub can truncate large compare ranges; walk head history and exclude ancestors of base.
+            const bySha = new Map(commits.map(commit => [commit.sha, commit]));
+            if (base?.sha === state.revision) bySha.set(base.sha, base);
+            const listedOrder = [];
+            let seenBase = false;
+            const computeDiff = () => {
+              const inBase = new Set([state.revision]);
+              const queue = [state.revision];
+              while (queue.length) {
+                const current = bySha.get(queue.pop());
+                for (const parent of current?.parents || []) {
+                  if (parent?.sha && !inBase.has(parent.sha)) {
+                    inBase.add(parent.sha);
+                    queue.push(parent.sha);
+                  }
+                }
+              }
+              const merged = new Map();
+              for (const commit of commits) {
+                if (!inBase.has(commit.sha)) merged.set(commit.sha, commit);
+              }
+              for (let i = listedOrder.length - 1; i >= 0; i--) {
+                const commit = listedOrder[i];
+                if (!inBase.has(commit.sha) && !merged.has(commit.sha)) merged.set(commit.sha, commit);
+              }
+              return merged;
+            };
+            let recovered = computeDiff();
             for (let page = 1; ; page++) {
               const listed = await github(`${repo}/commits?sha=${deployment.revision}&per_page=100&page=${page}`);
               if (!Array.isArray(listed)) throw new Error('Incomplete GitHub response');
-              let done = false;
               for (const commit of listed) {
-                if (commit.sha === state.revision) {
-                  done = true;
-                  break;
-                }
-                if (seen.has(commit.sha)) continue;
-                seen.add(commit.sha);
-                extra.push(commit);
+                if (commit.sha === state.revision) seenBase = true;
+                if (!bySha.has(commit.sha)) bySha.set(commit.sha, commit);
+                listedOrder.push(commit);
               }
-              if (done || listed.length < 100) break;
+              recovered = computeDiff();
+              if ((seenBase && recovered.size >= comparison.total_commits && recovered.has(deployment.revision))
+                  || listed.length < 100) break;
             }
-            commits = [...commits, ...extra.reverse()];
-            head = commits.find(commit => commit.sha === deployment.revision)
-              || await github(`${repo}/commits/${deployment.revision}`);
+            if (recovered.size < comparison.total_commits) {
+              throw new Error('Incomplete comparison commit recovery');
+            }
+            commits = [...recovered.values()];
+            head = recovered.get(deployment.revision);
           }
           const baseTree = base?.commit?.tree?.sha;
           const headTree = head?.commit?.tree?.sha;

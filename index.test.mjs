@@ -736,11 +736,54 @@ test('truncated compare responses recover tail commits and head tree from commit
 
   // Identical head tree recovered from commit history still detects unchanged code.
   const unchanged = await collect(async path => {
-    if (path.includes(`/commits?sha=${b}`)) return [commitObj(b, a), commitObj(c)];
+    if (path.includes(`/compare/${a}...${b}`)) {
+      return {status: 'ahead', total_commits: 2, base_commit: commitObj(a), commits: [commitObj(c)]};
+    }
+    if (path.includes(`/commits?sha=${b}`)) return [commitObj(b, a), commitObj(c), commitObj(a)];
     return get(path);
   }, state.repository, state, deployment, 'merge', false);
   assert.equal(unchanged.no_code_change, true);
   assert(unchanged.prs.every(p => p.body === null));
+
+  // Interleaved merge history continues past base to recover branch commits while excluding base ancestors.
+  const oldBase = '0'.repeat(40);
+  const branchOld = 'e'.repeat(40);
+  const mergeNode = (sha, parents, date = '2026-10-07T11:30:00Z') =>
+    ({sha, parents: parents.map(p => ({sha: p})), commit: {tree: {sha}, committer: {date}}});
+  const interleaved = await collect(async path => {
+    if (path.includes(`/compare/${a}...${b}`)) {
+      return {status: 'ahead', total_commits: 3, base_commit: mergeNode(a, [oldBase]), commits: [mergeNode(c, [branchOld])]};
+    }
+    if (path.includes(`/commits?sha=${b}`)) {
+      return [
+        mergeNode(b, [a, c], '2026-10-07T11:50:00Z'),
+        mergeNode(a, [oldBase], '2026-10-07T11:40:00Z'),
+        mergeNode(oldBase, [], '2026-10-07T11:35:00Z'),
+        mergeNode(c, [branchOld], '2026-10-07T11:20:00Z'),
+        mergeNode(branchOld, [], '2026-10-07T11:10:00Z'),
+      ];
+    }
+    if (path.includes('/pulls?state=closed')) {
+      return [
+        {...pr(10, oldBase), updated_at: '2026-10-07T11:36:00Z'},
+        {...pr(11, branchOld), updated_at: '2026-10-07T11:11:00Z'},
+        {...pr(12, c), updated_at: '2026-10-07T11:21:00Z'},
+        {...pr(13, b), updated_at: '2026-10-07T11:51:00Z'},
+      ];
+    }
+    if (path.includes('/pulls')) return [];
+    throw Error(path);
+  }, state.repository, state, deployment, 'merge', false);
+  assert.deepEqual(interleaved.prs.map(p => p.number), [11, 12, 13]);
+
+  // If recovery still cannot account for total_commits, reject rather than submit a partial delta.
+  await assert.rejects(collect(async path => {
+    if (path.includes(`/compare/${a}...${b}`)) {
+      return {status: 'ahead', total_commits: 5, base_commit: commitObj(a), commits: [commitObj(c)]};
+    }
+    if (path.includes(`/commits?sha=${b}`)) return [commitObj(b), commitObj(c), commitObj(a)];
+    return get(path);
+  }, state.repository, state, deployment, 'merge', false), /Incomplete comparison commit recovery/);
 });
 
 test('forward delta stops scanning closed PRs once a full page is older than the commit window', async () => {
